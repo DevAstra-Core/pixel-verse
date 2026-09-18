@@ -421,3 +421,24 @@ def get_keyword_id(name):
         search_keyword(name).get("results", [{}])[0].get("id")
         if search_keyword(name).get("results") else None
     ))
+
+
+
+
+
+#movie trailer addition
+
+def get_movie_videos(tmdb_movie_id):
+    """Fetches trailers/videos for a movie, returns the best YouTube trailer key if found."""
+    data = _get(f"/movie/{tmdb_movie_id}/videos")
+    results = data.get("results", [])
+
+    # Prefer an official YouTube trailer; fall back to any YouTube video
+    trailer = next(
+        (v for v in results if v.get("site") == "YouTube" and v.get("type") == "Trailer"),
+        None
+    )
+    if not trailer:
+        trailer = next((v for v in results if v.get("site") == "YouTube"), None)
+
+    return trailer["key"] if trailer else None

@@ -18,6 +18,7 @@ from services.tmdb_client import (
     get_south_indian_movies,
     smart_search,
     _contains_explicit_markers,
+    get_movie_videos, 
 )
 from utils.auth import get_user_id_from_token
 from services.preferences import get_adult_content_enabled
@@ -221,3 +222,19 @@ def south_indian_movies():
 
     data = get_or_set_cache(f"south_indian_movies_{adult_pref}", fetch_and_filter)
     return jsonify(data), 200
+
+
+
+
+
+
+from services.tmdb_client import get_movie_videos  # add to your existing import line
+
+@movies_bp.route("/<int:tmdb_movie_id>/trailer", methods=["GET"])
+def movie_trailer(tmdb_movie_id):
+    try:
+        youtube_key = get_movie_videos(tmdb_movie_id)
+        return jsonify({"youtube_key": youtube_key}), 200
+    except Exception as e:
+        print("TRAILER FETCH ERROR:", e)
+        return jsonify({"youtube_key": None}), 200
