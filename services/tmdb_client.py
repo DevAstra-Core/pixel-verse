@@ -428,17 +428,44 @@ def get_keyword_id(name):
 
 #movie trailer addition
 
-def get_movie_videos(tmdb_movie_id):
-    """Fetches trailers/videos for a movie, returns the best YouTube trailer key if found."""
-    data = _get(f"/movie/{tmdb_movie_id}/videos")
-    results = data.get("results", [])
-
-    # Prefer an official YouTube trailer; fall back to any YouTube video
+def _pick_best_trailer(results):
+    # Prefer an official trailer, then any trailer, then any YouTube video at all
     trailer = next(
-        (v for v in results if v.get("site") == "YouTube" and v.get("type") == "Trailer"),
+        (v for v in results if v.get("site") == "YouTube" and v.get("type") == "Trailer" and v.get("official")),
         None
     )
     if not trailer:
+        trailer = next(
+            (v for v in results if v.get("site") == "YouTube" and v.get("type") == "Trailer"),
+            None
+        )
+    if not trailer:
         trailer = next((v for v in results if v.get("site") == "YouTube"), None)
+    return trailer
+
+
+def get_movie_videos(tmdb_movie_id):
+    """Fetches trailers/videos for a movie, returns the best YouTube trailer key if found."""
+    # include_video_language broadens TMDB's default (English-only) video
+    # results to also include untagged videos — without this, movies whose
+    # trailer is tagged under a non-English language (very common for the
+    # Hindi/South Indian rows this app has) return an empty results list.
+    data = _get(f"/movie/{tmdb_movie_id}/videos", params={"include_video_language": "en,null"})
+    trailer = _pick_best_trailer(data.get("results", []))
+
+    if not trailer:
+        # Still nothing — the trailer is tagged under the movie's own
+        # original language (e.g. hi, ta). Look that up and retry once
+        # more, explicitly including it this time.
+        try:
+            original_language = get_movie_details(tmdb_movie_id).get("original_language")
+        except Exception:
+            original_language = None
+
+        if original_language:
+            data = _get(f"/movie/{tmdb_movie_id}/videos", params={
+                "include_video_language": f"en,{original_language},null"
+            })
+            trailer = _pick_best_trailer(data.get("results", []))
 
     return trailer["key"] if trailer else None
