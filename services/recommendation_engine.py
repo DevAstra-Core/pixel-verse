@@ -1,15 +1,13 @@
-# services/recommendation_engine.py
 import time
 from services.supabase_client import supabase
 from services.preferences import get_adult_content_enabled
-from services.tmdb_client import get_movie_details, get_movies_by_genre_filtered, _contains_explicit_markers
+from services.tmdb_client import get_movie_details, get_movies_by_genre_filtered
+from services.content_moderation import filter_explicit_movies
 
 _rec_cache = {}
-REC_CACHE_TTL = 600  # 10 minutes — fast in-process cache, resets on restart
+REC_CACHE_TTL = 600  # 600 seconds
 
-# Persistent layer in the `user_recommendations_cache` Supabase table —
-# survives restarts/redeploys and is shared across all server instances.
-PERSISTENT_REC_CACHE_TTL = 3 * 60 * 60  # 3 hours
+PERSISTENT_REC_CACHE_TTL = 600  # 600 seconds
 
 
 def _get_persistent_recs(user_id):
@@ -48,15 +46,13 @@ def _delete_persistent_recs(user_id):
     except Exception as e:
         print("PERSISTENT REC CACHE DELETE ERROR:", e)
 
+
 MIN_HISTORY_FOR_RECS = 3
 MAX_SOURCE_MOVIES = 15
 MAX_RESULTS = 20
 
-# Weight per action type — reflects how strongly each signals real taste
 ACTION_WEIGHTS = {"watched": 3, "liked": 2, "wishlist": 1}
 
-# The full standard genre set, tightly bound — every candidate genre
-# must be one of these, nothing looser or more niche
 CORE_GENRES = {
     "Action": 28, "Adventure": 12, "Animation": 16, "Comedy": 35,
     "Crime": 80, "Documentary": 99, "Drama": 18, "Family": 10751,
@@ -68,21 +64,12 @@ CORE_GENRE_IDS = set(CORE_GENRES.values())
 
 
 def invalidate_recommendations_cache(user_id):
-    """Call this whenever a user's wishlist/liked/watched changes,
-    so their next recommendation request (and genre score lookup)
-    recomputes fresh instead of serving a stale cached result."""
     _rec_cache.pop(user_id, None)
     _score_cache.pop(user_id, None)
     _delete_persistent_recs(user_id)
 
 
 def _get_weighted_user_movies(user_id):
-    """
-    Merge wishlist + liked + watched into one true chronological timeline,
-    with each movie assigned its HIGHEST applicable weight (watched > liked
-    > wishlist) if it appears in more than one list. Returns the most
-    recent MAX_SOURCE_MOVIES as (movie_id, weight) pairs.
-    """
     watched = supabase.table("watched_movies").select("tmdb_movie_id, watched_at").eq("user_id", user_id).execute()
     liked = supabase.table("liked_movies").select("tmdb_movie_id, liked_at").eq("user_id", user_id).execute()
     wishlist = supabase.table("wishlist").select("tmdb_movie_id, added_at").eq("user_id", user_id).execute()
@@ -141,8 +128,6 @@ def _get_audience_skew(movie_ids):
 
 
 def _build_top_weighted_genres(weighted_movies):
-    """Tally genre WEIGHT (not raw count) across the user's sample,
-    restricted to CORE_GENRE_IDS. Returns the top 2 as (genre_id, weight)."""
     genre_weight = {}
 
     for movie_id, weight in weighted_movies:
@@ -188,11 +173,8 @@ def _compute_recommendations(user_id):
 
     for genre_id, weight in top_genres:
         quota = max(3, round(MAX_RESULTS * (weight / total_weight)))
+        fetch_limit = quota + 4
         try:
-            # Fetch candidates for this genre WITHOUT restricting adult
-            # content at the TMDB query level — we filter that separately,
-            # after we already have the top-genre matches, so the person's
-            # actual taste (genre) always drives selection first.
             movies = get_movies_by_genre_filtered(
                 genre_id,
                 certification_lte=cert_lte,
@@ -208,7 +190,7 @@ def _compute_recommendations(user_id):
                     candidates.append(m)
                     seen_ids.add(m["id"])
                     added += 1
-                    if added >= quota:
+                    if added >= fetch_limit:
                         break
         except Exception:
             pass
@@ -217,14 +199,8 @@ def _compute_recommendations(user_id):
         excluded = {27, 53, 80, 10752}
         candidates = [m for m in candidates if not set(m.get("genre_ids", [])) & excluded]
 
-    # Explicit-content check runs LAST, as its own pass over the genre-
-    # matched candidates — respects the user's toggle instead of always
-    # blocking regardless of preference.
     if not adult_pref:
-        candidates = [
-            m for m in candidates
-            if not m.get("adult") and not _contains_explicit_markers(m)
-        ]
+        candidates = filter_explicit_movies(candidates)
 
     return candidates[:MAX_RESULTS]
 
@@ -232,14 +208,10 @@ def _compute_recommendations(user_id):
 def get_recommendations_for_user(user_id):
     now = time.time()
 
-    # L1: fast in-process cache (10 min, per server instance)
     cached = _rec_cache.get(user_id)
     if cached and (now - cached[0]) < REC_CACHE_TTL:
         return cached[1]
 
-    # L2: persistent Supabase cache (3 hrs, survives restarts, shared
-    # across instances) — avoids recomputing/re-hitting TMDB on every
-    # cold start or across horizontally-scaled server processes.
     persistent = _get_persistent_recs(user_id)
     if persistent is not None:
         _rec_cache[user_id] = (now, persistent)
@@ -252,28 +224,10 @@ def get_recommendations_for_user(user_id):
     return results
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
 _score_cache = {}
 
 
 def get_user_genre_scores(user_id):
-    """
-    Returns a weighted score per core genre across the user's ENTIRE
-    history (not sample-limited like recommendations). Used for the
-    profile page's taste breakdown.
-    """
     now = time.time()
     cached = _score_cache.get(user_id)
     if cached and (now - cached[0]) < REC_CACHE_TTL:
