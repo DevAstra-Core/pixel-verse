@@ -8,6 +8,7 @@ from services.content_moderation import filter_explicit_movies, record_explicit
 import time
 from datetime import datetime
 import re
+from concurrent.futures import ThreadPoolExecutor
 
 
 _cache = {}
@@ -52,11 +53,28 @@ def _get_cached(cache_key, fetch_fn):
     return data
 
 
+# Words/phrases matched against title + original title + overview. A marker
+# matches when a word STARTS with it ("nude" matches nude, nudes, nudity-less
+# forms; "prostitut" matches prostitute/prostitution; "sex" matches sexual,
+# sexy...). Everything is lower/upper-case insensitive.
 EXPLICIT_CONTENT_MARKERS = [
+    # original list
     "xxx", "hooker", "erotic", "softcore", "porn", "prostitut",
     "escort", "sex worker", "nude photography", "strip club",
-    "stripper", "seduction game", "vmx", "adult film","ghost stories",
-    "blue film", "desnudos", "365 days", "hotel desire", "provocazione","adultery","pussycat","virgin","aunt","seduction","seductive","affair","infidelity",
+    "stripper", "seduction game", "vmx", "adult film", "ghost stories",
+    "blue film", "desnudos", "365 days", "hotel desire", "provocazione",
+    "adultery", "pussycat", "virgin", "aunt", "seduction", "seductive",
+    "affair", "infidelity",
+    # added
+    "sex", "nsfw", "x-rated", "hardcore", "smut", "nude", "nudity",
+    "kink", "fetish", "hookup", "hook-up", "intercourse", "genitalia",
+    "libido", "arousal", "lewd", "obscene", "vulgar", "raunchy", "steamy",
+    "uncensored", "r-rated", "nc-17", "18+", "topless", "naked",
+    "striptease", "camgirl", "onlyfans", "bdsm", "bondage", "voyeur",
+    "exhibitionism", "orgasm", "foreplay", "masturbation", "brothel",
+    "one-night stand", "friends with benefits", "fwb", "dtf", "lust",
+    # NOT included on purpose: "adult" (blocks "young adult", "adulthood"),
+    # "strip" (blocks "comic strip"), "explicit" (too vague on its own)
 ]
 
 
@@ -127,11 +145,15 @@ def _get(endpoint, params=None, use_ai=False):
 # Curated list of TMDB keyword terms that reliably indicate explicit
 # content — resolved to their keyword IDs once, then excluded directly
 # in every discover-based request (genre, year, company, recommendations).
+# Each term is looked up ONCE on TMDB (first match wins) and then every
+# discover request excludes movies tagged with it. Only real TMDB keyword
+# names help here -- slang like "nsfw" or "dtf" belongs in the word list above.
 EXPLICIT_KEYWORD_TERMS = [
-    "softcore", "erotica", "erotic movie", "pornography","porn","lust","sex", "porn", "nsfw", "adult", "erotica", "explicit", "x-rated", "xxx", "hardcore", "softcore", "smut", "nudes", "sexting", "kink", "fetish", "hookup", "intercourse", "genitalia", "nudity", "libido", "arousal"
-"pornography", "erotic", "lewd", "obscene", "vulgar", "raunchy", "steamy", "uncensored", "r-rated", "nc-17", "18+", "topless", "naked", "strip", "striptease", "camgirl", "onlyfans", "bdsm", "bondage", "voyeur", "exhibitionism", "orgasm", "foreplay", "masturbation", "prostitution", "escort", "brothel", "one-night stand", "friends with benefits", "fwb", "dTF", "hook-up", "affair", "adultery", "infidelity"
-
-    "sex work", "sexploitation", "female nudity", "male nudity","nude","virgin","seduction","seductive","affair","infidelity","xxx","hooker","prostitut","escort","sex worker","nude photography","strip club","stripper","seduction game","vmx","adult film","ghost stories",
+    "softcore", "erotica", "erotic movie", "pornography", "porn",
+    "sex work", "sexploitation", "female nudity", "male nudity", "nudity",
+    "nude", "sex", "kink", "fetish", "bdsm", "bondage", "voyeur", "orgasm",
+    "masturbation", "prostitution", "brothel", "striptease", "stripper",
+    "strip club", "sex scene",
 ]
 
 _explicit_keyword_ids_cache = None
@@ -142,15 +164,29 @@ def get_explicit_keyword_ids():
     if _explicit_keyword_ids_cache is not None:
         return _explicit_keyword_ids_cache
 
-    ids = []
-    for term in EXPLICIT_KEYWORD_TERMS:
-        kid = get_keyword_id(term)
-        if kid:
-            ids.append(kid)
+    terms = list(dict.fromkeys(EXPLICIT_KEYWORD_TERMS))   # drop duplicates
+    failed = False
 
-    # Only cache a COMPLETE lookup. If TMDB failed or returned nothing, try
-    # again next time instead of disabling the keyword filter for good.
-    if len(ids) == len(EXPLICIT_KEYWORD_TERMS):
+    def lookup(term):
+        nonlocal failed
+        try:
+            return get_keyword_id(term)
+        except Exception as e:
+            failed = True
+            print(f"EXPLICIT KEYWORD LOOKUP ERROR for '{term}':", e)
+            return None
+
+    # Looked up in parallel: one burst of requests after each server start,
+    # instead of one slow request per term.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        found = list(pool.map(lookup, terms))
+
+    ids = list(dict.fromkeys(k for k in found if k))
+
+    # A term TMDB simply has no keyword for is fine. Only a real failure
+    # (network error) skips caching, so the lookup is retried next request
+    # instead of disabling the keyword filter for good.
+    if not failed:
         _explicit_keyword_ids_cache = ids
     return ids
 
@@ -507,10 +543,11 @@ def get_movie_credits_light(tmdb_movie_id):
 def get_keyword_id(name):
     """Resolves a keyword name to its TMDB id, cached indefinitely
     since keyword-name-to-id mappings never change."""
-    return _get_cached(f"keyword_id_{name}", lambda: (
-        search_keyword(name).get("results", [{}])[0].get("id")
-        if search_keyword(name).get("results") else None
-    ))
+    def lookup():
+        results = search_keyword(name).get("results", [])   # ONE request, not two
+        return results[0].get("id") if results else None
+
+    return _get_cached(f"keyword_id_{name}", lookup)
 
 
 
