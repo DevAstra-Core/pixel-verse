@@ -128,8 +128,10 @@ def _get(endpoint, params=None, use_ai=False):
 # content — resolved to their keyword IDs once, then excluded directly
 # in every discover-based request (genre, year, company, recommendations).
 EXPLICIT_KEYWORD_TERMS = [
-    "softcore", "erotica", "erotic movie", "pornography",
-    "sex work", "sexploitation", "female nudity", "male nudity",
+    "softcore", "erotica", "erotic movie", "pornography","porn","lust","sex", "porn", "nsfw", "adult", "erotica", "explicit", "x-rated", "xxx", "hardcore", "softcore", "smut", "nudes", "sexting", "kink", "fetish", "hookup", "intercourse", "genitalia", "nudity", "libido", "arousal"
+"pornography", "erotic", "lewd", "obscene", "vulgar", "raunchy", "steamy", "uncensored", "r-rated", "nc-17", "18+", "topless", "naked", "strip", "striptease", "camgirl", "onlyfans", "bdsm", "bondage", "voyeur", "exhibitionism", "orgasm", "foreplay", "masturbation", "prostitution", "escort", "brothel", "one-night stand", "friends with benefits", "fwb", "dTF", "hook-up", "affair", "adultery", "infidelity"
+
+    "sex work", "sexploitation", "female nudity", "male nudity","nude","virgin","seduction","seductive","affair","infidelity","xxx","hooker","prostitut","escort","sex worker","nude photography","strip club","stripper","seduction game","vmx","adult film","ghost stories",
 ]
 
 _explicit_keyword_ids_cache = None
