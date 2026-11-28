@@ -4,6 +4,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from config import TMDB_API_KEY, TMDB_BASE_URL
 from services.homepage_cache import get_or_set_cache
+from services.content_moderation import filter_explicit_movies, record_explicit
 import time
 from datetime import datetime
 import re
@@ -59,15 +60,28 @@ EXPLICIT_CONTENT_MARKERS = [
 ]
 
 
+# Each marker must START at a word boundary, so "aunt" no longer matches
+# "haunted" and "xxx" no longer matches the middle of a word. Stems such as
+# "prostitut" and "porn" still match prostitute / pornography.
+_MARKER_PATTERN = re.compile(
+    r"\b(?:" + "|".join(re.escape(m) for m in EXPLICIT_CONTENT_MARKERS) + r")",
+    re.IGNORECASE,
+)
+
+
 def _contains_explicit_markers(movie):
     text = " ".join([
         movie.get("title", "") or "",
         movie.get("original_title", "") or "",
         movie.get("overview", "") or "",
-    ]).lower()
-    return any(marker in text for marker in EXPLICIT_CONTENT_MARKERS)
+    ])
+    return bool(_MARKER_PATTERN.search(text))
 
-def _get(endpoint, params=None):
+
+def _is_movie_list(results):
+    return any(isinstance(m, dict) and "title" in m for m in results)
+
+def _get(endpoint, params=None, use_ai=False):
     if params is None:
         params = {}
     params.setdefault("include_adult", "false")
@@ -81,12 +95,31 @@ def _get(endpoint, params=None):
         # Always filter untranslated titles, regardless of adult-content setting
         data["results"] = [m for m in data["results"] if not _has_untranslated_title(m)]
 
-        # Adult-content filtering only applies when the setting is off
-        if params.get("include_adult") == "false":
+        # Remember anything the cheap checks flag as explicit -- even when the
+        # user's filter is OFF and the movie is still shown -- so it is already
+        # known (no AI call needed) the next time any user's filter is ON.
+        if _is_movie_list(data["results"]):
+            try:
+                record_explicit([m for m in data["results"]
+                                 if m.get("adult") or _contains_explicit_markers(m)])
+            except Exception as e:
+                print("RECORD EXPLICIT ERROR:", e)
+
+        # Adult-content filtering only applies when the setting is off.
+        # EVERY movie list passes through this one gate:
+        #   1) TMDB adult flag  2) word markers  3) Groq verdict -- ONLY when
+        #   the caller asks for it (use_ai=True: search + recommendations).
+        #   The homepage never uses the AI, so it stays fast and token-free.
+        if params.get("include_adult") == "false" and _is_movie_list(data["results"]):
             data["results"] = [
                 m for m in data["results"]
-                if not m.get("softcore") and not _contains_explicit_markers(m)
+                if not m.get("adult") and not _contains_explicit_markers(m)
             ]
+            if use_ai:
+                try:
+                    data["results"] = filter_explicit_movies(data["results"])
+                except Exception as e:
+                    print("MODERATION GATE ERROR:", e)
 
     return data
 
@@ -113,9 +146,58 @@ def get_explicit_keyword_ids():
         if kid:
             ids.append(kid)
 
-    _explicit_keyword_ids_cache = ids
+    # Only cache a COMPLETE lookup. If TMDB failed or returned nothing, try
+    # again next time instead of disabling the keyword filter for good.
+    if len(ids) == len(EXPLICIT_KEYWORD_TERMS):
+        _explicit_keyword_ids_cache = ids
     return ids
 
+
+def _apply_adult_filter(params, include_adult):
+    """Adds TMDB's without_keywords exclusion to a /discover request."""
+    if not include_adult:
+        try:
+            ids = get_explicit_keyword_ids()
+        except Exception as e:
+            print("EXPLICIT KEYWORD LOOKUP ERROR:", e)
+            ids = []
+        if ids:
+            params["without_keywords"] = "|".join(str(k) for k in ids)
+    return params
+
+
+
+# Highest certification shown when the adult-content filter is ON.
+# Change these two values to make the platform stricter or looser.
+FAMILY_MAX_CERT = {"US": "PG-13", "IN": "UA"}
+MIN_RATED_RESULTS = 8   # if the rating cap leaves fewer than this, retry without it
+
+# Indian-language rows are rated on TMDB under IN (U / UA / A), not US.
+RATING_COUNTRY_BY_LANGUAGE = {
+    "hi": "IN", "bn": "IN", "ta": "IN", "te": "IN",
+    "ml": "IN", "kn": "IN", "pa": "IN", "mr": "IN",
+}
+
+
+def _discover(params, include_adult, use_ai=False, country="US"):
+    """/discover/movie with every layer that TMDB can apply for us:
+    explicit-keyword exclusion + certification (rating) cap. The cap drops
+    movies that have no rating on TMDB, so if it leaves too few results we
+    retry once without it (keywords, word list and optionally AI still apply)."""
+    params = dict(params)
+    _apply_adult_filter(params, include_adult)
+
+    if not include_adult and "certification.lte" not in params and "certification.gte" not in params:
+        max_cert = FAMILY_MAX_CERT.get(country)
+        if max_cert:
+            rated = dict(params)
+            rated["certification_country"] = country
+            rated["certification.lte"] = max_cert
+            data = _get("/discover/movie", params=rated, use_ai=use_ai)
+            if len(data.get("results", [])) >= MIN_RATED_RESULTS:
+                return data
+
+    return _get("/discover/movie", params=params, use_ai=use_ai)
 
 
 def get_trending(time_window="week", include_adult=False):
@@ -139,18 +221,18 @@ GENRE_TONE_EXCLUSIONS = {
     878: [16, 10751],          # Science Fiction: exclude Animation, Family
 }
 
-def get_movies_by_genre(genre_id, page=1, apply_tone_filter=False, include_adult=False):
+def get_movies_by_genre(genre_id, page=1, apply_tone_filter=False, include_adult=False, use_ai=False):
     params = {"with_genres": genre_id, "page": page, "sort_by": "popularity.desc", "include_adult": str(include_adult).lower()}
     if apply_tone_filter and genre_id in GENRE_TONE_EXCLUSIONS:
         exclude = GENRE_TONE_EXCLUSIONS[genre_id]
         params["without_genres"] = "|".join(str(g) for g in exclude)
 
-    cache_key = f"genre_{genre_id}_{page}_{apply_tone_filter}_{include_adult}"
-    return get_or_set_cache(cache_key, lambda: _get("/discover/movie", params=params))
+    cache_key = f"genre_{genre_id}_{page}_{apply_tone_filter}_{include_adult}_{use_ai}"
+    return get_or_set_cache(cache_key, lambda: _discover(params, include_adult, use_ai))
 
 
 def search_movies(query, page=1, include_adult=False):
-    return _get("/search/movie", params={"query": query, "page": page, "include_adult": str(include_adult).lower()})
+    return _get("/search/movie", params={"query": query, "page": page, "include_adult": str(include_adult).lower()}, use_ai=True)
 
 
 
@@ -177,12 +259,14 @@ def get_movie_keywords(tmdb_movie_id):
     return [k["id"] for k in data.get("keywords", [])]
 
 
-def get_movies_by_keywords(keyword_ids, exclude_id=None):
+def get_movies_by_keywords(keyword_ids, exclude_id=None, include_adult=False):
     """Discover movies sharing any of the given TMDB keyword ids."""
     if not keyword_ids:
         return []
     keyword_str = "|".join(str(k) for k in keyword_ids[:5])  # limit to top 5 keywords
-    data = _get("/discover/movie", params={"with_keywords": keyword_str, "sort_by": "popularity.desc"})
+    params = {"with_keywords": keyword_str, "sort_by": "popularity.desc"}
+    _apply_adult_filter(params, include_adult)
+    data = _get("/discover/movie", params=params)
     results = data.get("results", [])
     if exclude_id:
         results = [m for m in results if m["id"] != exclude_id]
@@ -229,19 +313,23 @@ def get_similar_movies(tmdb_movie_id):
 
 
 def get_movies_by_company(company_id, page=1, include_adult=False):
+    params = {"with_companies": company_id, "page": page, "include_adult": str(include_adult).lower()}
+    _apply_adult_filter(params, include_adult)
     return get_or_set_cache(
         f"company_{company_id}_{page}_{include_adult}",
-        lambda: _get("/discover/movie", params={"with_companies": company_id, "page": page, "include_adult": str(include_adult).lower()})
+        lambda: _discover(params, include_adult)
     )
 
 
 def get_movies_by_year(year, page=1, include_adult=False):
+    params = {
+        "primary_release_year": year, "sort_by": "vote_average.desc",
+        "vote_count.gte": 100, "page": page, "include_adult": str(include_adult).lower()
+    }
+    _apply_adult_filter(params, include_adult)
     return get_or_set_cache(
         f"year_{year}_{page}_{include_adult}",
-        lambda: _get("/discover/movie", params={
-            "primary_release_year": year, "sort_by": "vote_average.desc",
-            "vote_count.gte": 100, "page": page, "include_adult": str(include_adult).lower()
-        })
+        lambda: _discover(params, include_adult)
     )
 
 
@@ -289,10 +377,10 @@ def smart_search(query, page=1, include_adult=False):
 
     if matched_language:
         genre_id = matched_genre["id"] if matched_genre else None
-        return get_movies_by_language(matched_language, genre_id, page, apply_tone_filter=True, origin_country=matched_country)
+        return get_movies_by_language(matched_language, genre_id, page, apply_tone_filter=True, origin_country=matched_country, include_adult=include_adult, use_ai=True)
 
     if matched_genre:
-        return get_movies_by_genre(matched_genre["id"], page, apply_tone_filter=True, include_adult=include_adult)
+        return get_movies_by_genre(matched_genre["id"], page, apply_tone_filter=True, include_adult=include_adult, use_ai=True)
 
     return search_movies(query, page, include_adult=include_adult)
 
@@ -310,10 +398,7 @@ def get_movies_by_genre_filtered(genre_id, page=1, certification_lte=None, certi
     if exclusions:
         params["without_genres"] = "|".join(str(g) for g in exclusions)
 
-    if not include_adult:
-        keyword_ids = get_explicit_keyword_ids()
-        if keyword_ids:
-            params["without_keywords"] = "|".join(str(k) for k in keyword_ids)
+    _apply_adult_filter(params, include_adult)
 
     if certification_lte or certification_gte:
         params["certification_country"] = "US"
@@ -322,7 +407,7 @@ def get_movies_by_genre_filtered(genre_id, page=1, certification_lte=None, certi
         if certification_gte:
             params["certification.gte"] = certification_gte
 
-    return _get("/discover/movie", params=params)
+    return _discover(params, include_adult, use_ai=True)
 
 
 
@@ -346,7 +431,7 @@ LANGUAGE_MAP = {
     "hollywood": "en",
     "english": "en",
 }
-def get_movies_by_language(language_code, genre_id=None, page=1, apply_tone_filter=False, origin_country=None):
+def get_movies_by_language(language_code, genre_id=None, page=1, apply_tone_filter=False, origin_country=None, include_adult=False, use_ai=False):
     current_year = datetime.now().year
 
     def build_params(years_back, min_votes):
@@ -364,15 +449,18 @@ def get_movies_by_language(language_code, genre_id=None, page=1, apply_tone_filt
             if apply_tone_filter and genre_id in GENRE_TONE_EXCLUSIONS:
                 exclude = GENRE_TONE_EXCLUSIONS[genre_id]
                 params["without_genres"] = "|".join(str(g) for g in exclude)
+        params["include_adult"] = str(include_adult).lower()
         return params
 
-    data = _get("/discover/movie", params=build_params(20, 15))   # was 10, 20
+    country = RATING_COUNTRY_BY_LANGUAGE.get(language_code, "US")
+
+    data = _discover(build_params(20, 15), include_adult, use_ai, country)   # was 10, 20
 
     if len(data.get("results", [])) < 8:
-        data = _get("/discover/movie", params=build_params(30, 5))   # was 20, 5
+        data = _discover(build_params(30, 5), include_adult, use_ai, country)   # was 20, 5
 
     if len(data.get("results", [])) < 8:
-        data = _get("/discover/movie", params=build_params(50, 0))
+        data = _discover(build_params(50, 0), include_adult, use_ai, country)
 
     return data
 
@@ -380,7 +468,7 @@ def get_movies_by_language(language_code, genre_id=None, page=1, apply_tone_filt
 SOUTH_INDIAN_LANGUAGES = ["ta", "te", "ml", "kn"]  # Tamil, Telugu, Malayalam, Kannada
 
 
-def get_south_indian_movies(apply_tone_filter=False):
+def get_south_indian_movies(apply_tone_filter=False, include_adult=False):
     """
     Merges popular movies across Tamil, Telugu, Malayalam and Kannada into
     one row, interleaved round-robin so no single language dominates the
@@ -389,7 +477,7 @@ def get_south_indian_movies(apply_tone_filter=False):
     per_language_lists = []
     for lang in SOUTH_INDIAN_LANGUAGES:
         try:
-            data = get_movies_by_language(lang, apply_tone_filter=apply_tone_filter)
+            data = get_movies_by_language(lang, apply_tone_filter=apply_tone_filter, include_adult=include_adult)
             per_language_lists.append(data.get("results", []))
         except Exception:
             per_language_lists.append([])

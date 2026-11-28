@@ -3,6 +3,7 @@ import time
 from services.supabase_client import supabase
 from services.preferences import get_adult_content_enabled
 from services.tmdb_client import get_movie_details, get_movies_by_genre_filtered, _contains_explicit_markers
+from services.content_moderation import filter_explicit_movies
 
 _rec_cache = {}
 REC_CACHE_TTL = 600  # 10 minutes — fast in-process cache, resets on restart
@@ -12,7 +13,7 @@ REC_CACHE_TTL = 600  # 10 minutes — fast in-process cache, resets on restart
 PERSISTENT_REC_CACHE_TTL = 3 * 60 * 60  # 3 hours
 
 
-def _get_persistent_recs(user_id):
+def _get_persistent_recs(user_id, adult_pref):
     try:
         result = supabase.table("user_recommendations_cache") \
             .select("recommendations, updated_at") \
@@ -21,18 +22,22 @@ def _get_persistent_recs(user_id):
             .execute()
         if result and result.data:
             age = time.time() - result.data["updated_at"]
-            if age < PERSISTENT_REC_CACHE_TTL:
-                return result.data["recommendations"]
+            stored = result.data["recommendations"]
+            # New format: {"adult_pref": bool, "results": [...]}. Old rows
+            # (a bare list) have no setting recorded, so they are ignored.
+            if age < PERSISTENT_REC_CACHE_TTL and isinstance(stored, dict) \
+                    and stored.get("adult_pref") == adult_pref:
+                return stored.get("results")
     except Exception as e:
         print("PERSISTENT REC CACHE READ ERROR:", e)
     return None
 
 
-def _set_persistent_recs(user_id, results):
+def _set_persistent_recs(user_id, results, adult_pref):
     try:
         supabase.table("user_recommendations_cache").upsert({
             "user_id": user_id,
-            "recommendations": results,
+            "recommendations": {"adult_pref": adult_pref, "results": results},
             "updated_at": time.time(),
         }, on_conflict="user_id").execute()
     except Exception as e:
@@ -225,30 +230,37 @@ def _compute_recommendations(user_id):
             m for m in candidates
             if not m.get("adult") and not _contains_explicit_markers(m)
         ]
+        try:
+            candidates = filter_explicit_movies(candidates)
+        except Exception as e:
+            print("MODERATION ERROR IN RECOMMENDATIONS:", e)
 
     return candidates[:MAX_RESULTS]
 
 
 def get_recommendations_for_user(user_id):
     now = time.time()
+    adult_pref = get_adult_content_enabled(user_id)
 
-    # L1: fast in-process cache (10 min, per server instance)
+    # L1: fast in-process cache (10 min, per server instance) — only valid
+    # for the toggle value it was built with, so flipping the toggle can
+    # never serve stale results.
     cached = _rec_cache.get(user_id)
-    if cached and (now - cached[0]) < REC_CACHE_TTL:
+    if cached and (now - cached[0]) < REC_CACHE_TTL and cached[2] == adult_pref:
         return cached[1]
 
     # L2: persistent Supabase cache (3 hrs, survives restarts, shared
     # across instances) — avoids recomputing/re-hitting TMDB on every
     # cold start or across horizontally-scaled server processes.
-    persistent = _get_persistent_recs(user_id)
+    persistent = _get_persistent_recs(user_id, adult_pref)
     if persistent is not None:
-        _rec_cache[user_id] = (now, persistent)
+        _rec_cache[user_id] = (now, persistent, adult_pref)
         return persistent
 
     results = _compute_recommendations(user_id)
 
-    _rec_cache[user_id] = (now, results)
-    _set_persistent_recs(user_id, results)
+    _rec_cache[user_id] = (now, results, adult_pref)
+    _set_persistent_recs(user_id, results, adult_pref)
     return results
 
 
